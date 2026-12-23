@@ -34,7 +34,7 @@ LANG = os.getenv("STEAM_LANGUAGE", "english")
 MIN_DISCOUNT = int(os.getenv("MIN_DISCOUNT_PERCENT", "80"))
 MAX_SEARCH_PAGES = int(os.getenv("MAX_SEARCH_PAGES", "12"))
 
-app = FastAPI(title="Steam Free Bot", version="1.6.0")
+app = FastAPI(title="SteamFreeBot", version="1.6.5")
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 
@@ -149,6 +149,22 @@ def conn():
             stopped INTEGER NOT NULL DEFAULT 0 CHECK(stopped IN (0,1)),
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )"""
+    )
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS mail_delivery_runs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            delivered_at TEXT NOT NULL,
+            delivery_date TEXT NOT NULL,
+            trigger TEXT NOT NULL
+        )"""
+    )
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS mail_delivery_items(
+            run_id INTEGER NOT NULL,
+            appid INTEGER NOT NULL,
+            PRIMARY KEY(run_id, appid),
+            FOREIGN KEY(run_id) REFERENCES mail_delivery_runs(id)
         )"""
     )
     c.execute(
@@ -1076,8 +1092,9 @@ def format_mail(rows, heading="Steam 期間限定無料作品"):
     if not rows:
         return heading + "\n\n現在検出中の Free to Keep はありません。"
     for r in rows:
+        title = f"【New!!】{r['title']}" if r.get("is_new") else r["title"]
         lines += [
-            r["title"],
+            title,
             f"通常価格: {r['original_price'] or '-'}",
             "現在価格: 無料（100% OFF / 永久取得候補）",
             "日本語: " + ("対応" if r.get("japanese_supported") else "非対応/未確認"),
@@ -1306,9 +1323,12 @@ def start_scan_background(send_new=True):
         return True
 
 
-def daily_mail():
+MAIL_DELIVERY_LOCK = threading.Lock()
+
+
+def _active_free_promotions() -> list[dict]:
     with conn() as c:
-        rows = [
+        return [
             dict(x)
             for x in c.execute(
                 """SELECT * FROM promotions
@@ -1318,9 +1338,78 @@ def daily_mail():
                 (int(datetime.now(timezone.utc).timestamp()),),
             )
         ]
-    if not rows:
-        return False, "No active Free to Keep promotions; daily mail skipped"
-    return send_mail(f"【Steam無料】本日の期間限定無料 {len(rows)}件", format_mail(rows))
+
+
+def _first_seen_on(value: str | None, target: date) -> bool:
+    if not value:
+        return False
+    try:
+        seen = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        return seen.astimezone(local_zone()).date() == target
+    except (TypeError, ValueError):
+        return False
+
+
+def _annotate_new_promotions(rows: list[dict]) -> list[dict]:
+    """Mark titles absent from the last successful promotion-list mail."""
+    with conn() as c:
+        previous = c.execute("SELECT id FROM mail_delivery_runs ORDER BY id DESC LIMIT 1").fetchone()
+        if previous:
+            previous_appids = {
+                int(row["appid"])
+                for row in c.execute(
+                    "SELECT appid FROM mail_delivery_items WHERE run_id=?",
+                    (previous["id"],),
+                )
+            }
+            new_appids = {int(row["appid"]) for row in rows} - previous_appids
+        else:
+            # There is no reliable pre-deployment mail snapshot. Avoid labeling
+            # long-running offers as new, while still identifying today's finds.
+            today = local_today()
+            new_appids = {
+                int(row["appid"])
+                for row in rows
+                if _first_seen_on(row.get("first_seen"), today)
+            }
+
+    return [{**row, "is_new": int(row["appid"]) in new_appids} for row in rows]
+
+
+def _record_promotion_delivery(rows: list[dict], trigger: str) -> None:
+    delivered_at = datetime.now(timezone.utc).isoformat()
+    with conn() as c:
+        cursor = c.execute(
+            "INSERT INTO mail_delivery_runs(delivered_at,delivery_date,trigger) VALUES(?,?,?)",
+            (delivered_at, local_today().isoformat(), trigger),
+        )
+        c.executemany(
+            "INSERT INTO mail_delivery_items(run_id,appid) VALUES(?,?)",
+            [(cursor.lastrowid, int(row["appid"])) for row in rows],
+        )
+        c.commit()
+
+
+def send_promotion_mail(trigger: str = "scheduled"):
+    with MAIL_DELIVERY_LOCK:
+        rows = _active_free_promotions()
+        if not rows:
+            return False, "No active Free to Keep promotions; daily mail skipped"
+        annotated_rows = _annotate_new_promotions(rows)
+        new_count = sum(1 for row in annotated_rows if row["is_new"])
+        ok, result = send_mail(
+            f"【new {new_count}】【Steam無料】本日の期間限定無料 {len(rows)}件",
+            format_mail(annotated_rows),
+        )
+        if ok:
+            _record_promotion_delivery(rows, trigger)
+        return ok, result
+
+
+def daily_mail():
+    return send_promotion_mail("scheduled")
 
 
 @app.on_event("startup")
@@ -1412,7 +1501,13 @@ def api_scan_status():
 
 @app.post("/api/test-mail")
 def test_mail():
-    ok, msg = send_mail("Steam Free Bot テストメール", "Steam Free Bot のメール設定は正常です。")
+    ok, msg = send_mail("SteamFreeBot テストメール", "SteamFreeBot のメール設定は正常です。")
+    return {"ok": ok, "message": msg}
+
+
+@app.post("/api/daily-mail")
+def manual_daily_mail():
+    ok, msg = send_promotion_mail("manual")
     return {"ok": ok, "message": msg}
 
 

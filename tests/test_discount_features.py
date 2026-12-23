@@ -33,6 +33,24 @@ def test_list_view_has_thumbnail():
     html = (Path(__file__).parents[1] / "app" / "templates" / "index.html").read_text(encoding="utf-8")
     assert ".list-view .thumb{display:block" in html
     assert "grid-template-columns:112px minmax(0,1fr)" in html
+    assert "SteamFreeBot" in html
+    assert "Steam Deal Pulse" not in html
+    assert "Steam Free Bot" not in html
+    assert "FREE / DEALS" in html
+
+
+def test_product_name_is_consistent_without_spaces():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    main = (root / "app" / "main.py").read_text(encoding="utf-8")
+    index = (root / "app" / "templates" / "index.html").read_text(encoding="utf-8")
+    recipients = (root / "app" / "templates" / "recipients.html").read_text(encoding="utf-8")
+    for source in (main, index, recipients):
+        assert "SteamFreeBot" in source
+        assert "Steam Deal Pulse" not in source
+        assert "Steam Free Bot" not in source
+
+
 def test_product_type_filter_and_discount_end_ui():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]

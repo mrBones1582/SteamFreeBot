@@ -16,4 +16,4 @@ def test_appdetails_rate_limit_defaults_are_conservative():
 
 
 def test_fix032_version():
-    assert main.app.version == '1.6.0'
+    assert main.app.version == '1.6.5'

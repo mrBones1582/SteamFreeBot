@@ -95,8 +95,83 @@ class RecipientTests(unittest.TestCase):
         self.assertEqual(result, 'sent')
         mocked_send.assert_called_once()
         subject, body = mocked_send.call_args.args
-        self.assertIn('期間限定無料 1件', subject)
-        self.assertIn('Free Test', body)
+        self.assertEqual(subject, '【new 1】【Steam無料】本日の期間限定無料 1件')
+        self.assertIn('【New!!】Free Test', body)
+
+    def test_only_titles_absent_from_previous_delivery_are_marked_new(self):
+        main.seed_initial_recipient()
+        now = main.datetime.now(main.timezone.utc).isoformat()
+        with main.conn() as database:
+            for appid, title in ((1001, 'Existing Title'), (1002, 'New Title')):
+                database.execute(
+                    """INSERT INTO promotions(
+                        appid,title,url,original_price,current_price,current_price_value,
+                        discount_percent,first_seen,last_seen,active,notified
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (appid, title, f'https://store.steampowered.com/app/{appid}/', '¥1,000', '無料', 0, 100, now, now, 1, 0),
+                )
+            database.commit()
+
+        main._record_promotion_delivery([{'appid': 1001}], 'scheduled')
+        with patch.object(main, 'send_mail', return_value=(True, 'sent')) as mocked_send:
+            ok, result = main.daily_mail()
+
+        self.assertTrue(ok)
+        self.assertEqual(result, 'sent')
+        subject, body = mocked_send.call_args.args
+        self.assertEqual(subject, '【new 1】【Steam無料】本日の期間限定無料 2件')
+        self.assertIn('\nExisting Title\n', body)
+        self.assertNotIn('【New!!】Existing Title', body)
+        self.assertIn('【New!!】New Title', body)
+
+    def test_manual_delivery_uses_and_advances_the_same_snapshot(self):
+        main.seed_initial_recipient()
+        now = main.datetime.now(main.timezone.utc).isoformat()
+        with main.conn() as database:
+            database.execute(
+                """INSERT INTO promotions(
+                    appid,title,url,original_price,current_price,current_price_value,
+                    discount_percent,first_seen,last_seen,active,notified
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (2001, 'Manual Title', 'https://store.steampowered.com/app/2001/', '¥1,000', '無料', 0, 100, now, now, 1, 0),
+            )
+            database.commit()
+
+        with patch.object(main, 'send_mail', return_value=(True, 'sent')) as mocked_send:
+            first = main.manual_daily_mail()
+            first_subject, first_body = mocked_send.call_args.args
+            second = main.manual_daily_mail()
+            second_subject, second_body = mocked_send.call_args.args
+
+        self.assertTrue(first['ok'])
+        self.assertTrue(second['ok'])
+        self.assertEqual(first_subject, '【new 1】【Steam無料】本日の期間限定無料 1件')
+        self.assertEqual(second_subject, '【new 0】【Steam無料】本日の期間限定無料 1件')
+        self.assertIn('【New!!】Manual Title', first_body)
+        self.assertNotIn('【New!!】Manual Title', second_body)
+        with main.conn() as database:
+            self.assertEqual(database.execute('SELECT COUNT(*) FROM mail_delivery_runs').fetchone()[0], 2)
+
+    def test_failed_delivery_does_not_advance_snapshot(self):
+        main.seed_initial_recipient()
+        now = main.datetime.now(main.timezone.utc).isoformat()
+        with main.conn() as database:
+            database.execute(
+                """INSERT INTO promotions(
+                    appid,title,url,original_price,current_price,current_price_value,
+                    discount_percent,first_seen,last_seen,active,notified
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (3001, 'Retry Title', 'https://store.steampowered.com/app/3001/', '¥1,000', '無料', 0, 100, now, now, 1, 0),
+            )
+            database.commit()
+
+        with patch.object(main, 'send_mail', return_value=(False, 'failed')):
+            ok, result = main.daily_mail()
+
+        self.assertFalse(ok)
+        self.assertEqual(result, 'failed')
+        with main.conn() as database:
+            self.assertEqual(database.execute('SELECT COUNT(*) FROM mail_delivery_runs').fetchone()[0], 0)
 
     def test_mail_is_sent_individually_to_active_recipients(self):
         main.create_recipient(main.RecipientPayload(email='one@example.com'))
